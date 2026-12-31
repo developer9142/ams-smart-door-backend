@@ -92,13 +92,21 @@ function deviceAuthMiddleware(req, res, next) {
   return authMiddleware(req, res, next);
 }
 
-function performUnlock(actor, method, durationSec) {
+function performUnlock(actor, method, durationSec, queueEspCommand = true) {
   const duration = Math.max(1, Math.min(30, Number(durationSec || store.state.settings.unlockDurationSec)));
   if (unlockTimer) clearInterval(unlockTimer);
 
   store.state.locked = false;
   store.state.unlockRemainingSeconds = duration;
-  store.state.pendingEspCommand = { command: 'UNLOCK', durationSec: duration, issuedAt: Date.now() };
+  if (queueEspCommand) {
+    store.state.pendingEspCommand = {
+      id: uid('cmd'),
+      command: 'UNLOCK',
+      durationSec: duration,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 45000
+    };
+  }
   store.state.telemetry.lastHeartbeat = nowLabel();
 
   store.addHistory({
@@ -131,20 +139,28 @@ function performUnlock(actor, method, durationSec) {
       clearInterval(unlockTimer);
       unlockTimer = null;
       if (!store.state.doorOpen || !store.state.settings.autoRelockOnClose) {
-        performLock('System', 'Auto-Relock Timer');
+        performLock('System', 'Auto-Relock Timer', false);
       }
     }
   }, 1000);
 }
 
-function performLock(actor, method) {
+function performLock(actor, method, queueEspCommand = true) {
   if (unlockTimer) {
     clearInterval(unlockTimer);
     unlockTimer = null;
   }
   store.state.locked = true;
   store.state.unlockRemainingSeconds = 0;
-  store.state.pendingEspCommand = { command: 'LOCK', durationSec: 0, issuedAt: Date.now() };
+  if (queueEspCommand) {
+    store.state.pendingEspCommand = {
+      id: uid('cmd'),
+      command: 'LOCK',
+      durationSec: 0,
+      issuedAt: Date.now(),
+      expiresAt: Date.now() + 45000
+    };
+  }
   store.state.telemetry.lastHeartbeat = nowLabel();
 
   store.addHistory({
@@ -228,7 +244,7 @@ function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
       });
     }
     if (store.state.settings.autoRelockOnClose && !store.state.locked) {
-      performLock('System', 'Door Close Auto-Relock');
+      performLock('System', 'Door Close Auto-Relock', false);
       return;
     }
   }
@@ -596,7 +612,7 @@ app.put('/api/device/settings', authMiddleware, (req, res) => {
 
 // --- ESP32 / Wokwi Device Endpoints ---
 app.post('/api/esp32/heartbeat', deviceAuthMiddleware, (req, res) => {
-  const { rssi, ip, doorOpen, firmwareVersion, wifiSsid } = req.body || {};
+  const { rssi, ip, doorOpen, firmwareVersion, wifiSsid, ackCommandId } = req.body || {};
   if (rssi !== undefined) store.state.telemetry.wifiRssiDbm = Number(rssi);
   if (ip) store.state.telemetry.ipAddress = String(ip);
   if (firmwareVersion) store.state.telemetry.firmwareVersion = String(firmwareVersion);
@@ -610,11 +626,19 @@ app.post('/api/esp32/heartbeat', deviceAuthMiddleware, (req, res) => {
     broadcastState();
   }
 
+  if (store.state.pendingEspCommand) {
+    if (ackCommandId && store.state.pendingEspCommand.id === ackCommandId) {
+      store.state.pendingEspCommand = null;
+    } else if (Date.now() > store.state.pendingEspCommand.expiresAt) {
+      store.state.pendingEspCommand = null;
+    }
+  }
+
   const cmd = store.state.pendingEspCommand;
-  store.state.pendingEspCommand = null;
 
   res.json({
     ok: true,
+    commandId: cmd ? cmd.id : '',
     command: cmd ? cmd.command : 'NONE',
     unlockDurationSec: cmd ? cmd.durationSec : store.state.settings.unlockDurationSec,
     settings: store.state.settings,
@@ -640,10 +664,10 @@ app.post('/api/esp32/event', deviceAuthMiddleware, (req, res) => {
       setDoorPhysicalState(false, 'ESP32 Reed Sensor');
       break;
     case 'EXIT_PRESSED':
-      performUnlock('Inside Egress', 'ESP32 Touch-to-Exit', store.state.settings.unlockDurationSec);
+      performUnlock('Inside Egress', 'ESP32 Touch-to-Exit', store.state.settings.unlockDurationSec, false);
       break;
     case 'PIN_UNLOCK':
-      performUnlock('Keypad User', 'ESP32 Local Cache PIN', store.state.settings.unlockDurationSec);
+      performUnlock('Keypad User', 'ESP32 Local Cache PIN', store.state.settings.unlockDurationSec, false);
       break;
     default:
       break;
