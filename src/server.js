@@ -5,18 +5,44 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const { WebSocketServer } = require('ws');
-const { hashSecret, verifySecret, signToken, verifyToken } = require('./security');
+const {
+  hashSecret,
+  verifySecret,
+  hashPinFast,
+  verifyPinFast,
+  sha256Hex,
+  signToken,
+  verifyToken
+} = require('./security');
 const { SmartDoorStore, nowLabel } = require('./store');
 
 const PORT = Number(process.env.PORT || 5000);
 const DEVICE_API_KEY = process.env.DEVICE_API_KEY || 'ams-esp32-dev-key';
 
 const app = express();
+app.disable('x-powered-by');
 app.use(helmet());
 app.use(cors());
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '128kb' }));
+
+// Sub-millisecond server execution timer header
+app.use((req, res, next) => {
+  const startNs = process.hrtime.bigint();
+  const origEnd = res.end;
+  res.end = function (...args) {
+    const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+    if (!res.headersSent) {
+      res.setHeader('X-Server-Time-Ms', elapsedMs.toFixed(3));
+    }
+    return origEnd.apply(this, args);
+  };
+  next();
+});
 
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
 const wss = new WebSocketServer({ server, path: '/ws/door' });
 const store = new SmartDoorStore();
 
@@ -29,6 +55,7 @@ function uid(prefix = 'id') {
 }
 
 function broadcastState(extra = {}) {
+  if (wss.clients.size === 0) return;
   const payload = JSON.stringify({
     type: 'STATE_UPDATE',
     locked: store.state.locked,
@@ -50,9 +77,7 @@ function broadcastState(extra = {}) {
 function authMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required' });
-  }
+  if (!token) return res.status(401).json({ error: 'Authentication required' });
   try {
     req.user = verifyToken(token);
     return next();
@@ -67,7 +92,7 @@ function deviceAuthMiddleware(req, res, next) {
   return authMiddleware(req, res, next);
 }
 
-async function performUnlock(actor, method, durationSec) {
+function performUnlock(actor, method, durationSec) {
   const duration = Math.max(1, Math.min(30, Number(durationSec || store.state.settings.unlockDurationSec)));
   if (unlockTimer) clearInterval(unlockTimer);
 
@@ -76,7 +101,7 @@ async function performUnlock(actor, method, durationSec) {
   store.state.pendingEspCommand = { command: 'UNLOCK', durationSec: duration, issuedAt: Date.now() };
   store.state.telemetry.lastHeartbeat = nowLabel();
 
-  await store.addHistory({
+  store.addHistory({
     id: uid('h'),
     timestamp: nowLabel(),
     actor,
@@ -86,7 +111,7 @@ async function performUnlock(actor, method, durationSec) {
     note: `Relay energized (${duration}s window)`
   });
 
-  await store.addNotification({
+  store.addNotification({
     id: uid('n'),
     title: 'Door Unlocked',
     message: `${actor} unlocked AMS Smart Door via ${method} for ${duration}s.`,
@@ -97,7 +122,7 @@ async function performUnlock(actor, method, durationSec) {
 
   broadcastState({ event: 'UNLOCKED' });
 
-  unlockTimer = setInterval(async () => {
+  unlockTimer = setInterval(() => {
     if (store.state.unlockRemainingSeconds > 0) {
       store.state.unlockRemainingSeconds -= 1;
       broadcastState();
@@ -106,13 +131,13 @@ async function performUnlock(actor, method, durationSec) {
       clearInterval(unlockTimer);
       unlockTimer = null;
       if (!store.state.doorOpen || !store.state.settings.autoRelockOnClose) {
-        await performLock('System', 'Auto-Relock Timer');
+        performLock('System', 'Auto-Relock Timer');
       }
     }
   }, 1000);
 }
 
-async function performLock(actor, method) {
+function performLock(actor, method) {
   if (unlockTimer) {
     clearInterval(unlockTimer);
     unlockTimer = null;
@@ -122,7 +147,7 @@ async function performLock(actor, method) {
   store.state.pendingEspCommand = { command: 'LOCK', durationSec: 0, issuedAt: Date.now() };
   store.state.telemetry.lastHeartbeat = nowLabel();
 
-  await store.addHistory({
+  store.addHistory({
     id: uid('h'),
     timestamp: nowLabel(),
     actor,
@@ -135,7 +160,7 @@ async function performLock(actor, method) {
   broadcastState({ event: 'LOCKED' });
 }
 
-async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
+function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
   const changed = store.state.doorOpen !== isOpen;
   store.state.doorOpen = isOpen;
   store.state.telemetry.lastHeartbeat = nowLabel();
@@ -148,7 +173,7 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
   if (isOpen) {
     store.state.doorOpenSeconds = 0;
     if (changed) {
-      await store.addHistory({
+      store.addHistory({
         id: uid('h'),
         timestamp: nowLabel(),
         actor: 'Reed Sensor (GPIO 32)',
@@ -159,7 +184,7 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
       });
     }
     let alerted = false;
-    doorOpenTimer = setInterval(async () => {
+    doorOpenTimer = setInterval(() => {
       if (!store.state.doorOpen) {
         clearInterval(doorOpenTimer);
         doorOpenTimer = null;
@@ -169,7 +194,7 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
       const threshold = store.state.settings.doorOpenAlertSec;
       if (!alerted && store.state.doorOpenSeconds >= threshold) {
         alerted = true;
-        await store.addNotification({
+        store.addNotification({
           id: uid('n'),
           title: 'Door Left Open Alert',
           message: `Glass door has remained open for over ${threshold}s.`,
@@ -177,7 +202,7 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
           severity: 'CRITICAL',
           read: false
         });
-        await store.addHistory({
+        store.addHistory({
           id: uid('h'),
           timestamp: nowLabel(),
           actor: 'System Monitor',
@@ -192,7 +217,7 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
   } else {
     store.state.doorOpenSeconds = 0;
     if (changed) {
-      await store.addHistory({
+      store.addHistory({
         id: uid('h'),
         timestamp: nowLabel(),
         actor: 'Reed Sensor (GPIO 32)',
@@ -203,33 +228,36 @@ async function setDoorPhysicalState(isOpen, source = 'Door Sensor') {
       });
     }
     if (store.state.settings.autoRelockOnClose && !store.state.locked) {
-      await performLock('System', 'Door Close Auto-Relock');
+      performLock('System', 'Door Close Auto-Relock');
       return;
     }
   }
   broadcastState();
 }
 
-// --- Health ---
+// --- Ultra-Fast Health & Keep-Alive ---
+app.get('/ping', (_req, res) => {
+  res.status(200).send('pong');
+});
+
 app.get(['/', '/health'], (_req, res) => {
   res.json({
     ok: true,
     service: 'AMS Smart Door API',
-    version: '1.0.0',
-    database: store.mongoConnected ? 'mongodb' : 'in-memory',
+    version: '1.1.0',
+    database: store.mongoConnected ? 'mongodb+hot-cache' : 'in-memory',
     wsPath: '/ws/door',
     timestamp: nowLabel()
   });
 });
 
 // --- Auth ---
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', (req, res) => {
   const { name, email, password } = req.body || {};
   if (!name || !email || !password || String(password).length < 6) {
     return res.status(400).json({ error: 'Name, valid email, and 6+ char password required.' });
   }
-  const existing = await store.findUserByEmail(String(email).trim());
-  if (existing) {
+  if (store.findUserByEmail(String(email).trim())) {
     return res.status(409).json({ error: 'Email already registered.' });
   }
   const user = {
@@ -238,12 +266,13 @@ app.post('/api/auth/register', async (req, res) => {
     email: String(email).trim().toLowerCase(),
     passwordHash: hashSecret(password),
     role: 'MEMBER',
-    pinHash: hashSecret('1234'),
+    pinHash: hashPinFast('1234'),
+    pinDeviceDigest: sha256Hex('1234'),
     pinLength: 4,
     active: true,
     createdAt: new Date().toISOString().slice(0, 10)
   };
-  await store.createUser(user);
+  store.createUser(user);
   const token = signToken(user);
   return res.status(201).json({
     token,
@@ -251,12 +280,12 @@ app.post('/api/auth/register', async (req, res) => {
   });
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password) {
     return res.status(400).json({ error: 'Email and password are required.' });
   }
-  const user = await store.findUserByEmail(String(email).trim());
+  const user = store.findUserByEmail(String(email).trim());
   if (!user || !verifySecret(password, user.passwordHash)) {
     return res.status(401).json({ error: 'Invalid credentials.' });
   }
@@ -270,7 +299,7 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
-// --- Door Status & Bootstrap ---
+// --- Door Status & Bootstrap (Sub-ms in-memory read) ---
 app.get('/api/door/status', authMiddleware, (_req, res) => {
   res.json({
     locked: store.state.locked,
@@ -285,8 +314,8 @@ app.get('/api/door/status', authMiddleware, (_req, res) => {
   });
 });
 
-app.get('/api/door/bootstrap', authMiddleware, async (req, res) => {
-  const currentUser = await store.findUserById(req.user.sub);
+app.get('/api/door/bootstrap', authMiddleware, (req, res) => {
+  const currentUser = store.findUserById(req.user.sub);
   res.json({
     locked: store.state.locked,
     doorOpen: store.state.doorOpen,
@@ -298,42 +327,41 @@ app.get('/api/door/bootstrap', authMiddleware, async (req, res) => {
     telemetry: store.state.telemetry,
     settings: store.state.settings,
     wifiConfig: store.state.wifiConfig,
-    users: await store.listUsers(),
-    guestPins: await store.listGuestPins(),
-    history: await store.listHistory(),
-    notifications: await store.listNotifications()
+    users: store.listUsers(),
+    guestPins: store.listGuestPins(),
+    history: store.listHistory(),
+    notifications: store.listNotifications()
   });
 });
 
 // --- Lock / Unlock ---
-app.post('/api/door/unlock', authMiddleware, async (req, res) => {
-  const durationSec = req.body?.durationSec;
-  await performUnlock(req.user.name || 'Authorized User', 'Mobile App', durationSec);
+app.post('/api/door/unlock', authMiddleware, (req, res) => {
+  performUnlock(req.user.name || 'Authorized User', 'Mobile App', req.body?.durationSec);
   res.json({ ok: true, locked: store.state.locked, unlockRemainingSeconds: store.state.unlockRemainingSeconds });
 });
 
-app.post('/api/door/lock', authMiddleware, async (req, res) => {
-  await performLock(req.user.name || 'Authorized User', 'Mobile App');
+app.post('/api/door/lock', authMiddleware, (req, res) => {
+  performLock(req.user.name || 'Authorized User', 'Mobile App');
   res.json({ ok: true, locked: store.state.locked });
 });
 
-app.post('/api/door/simulate/door-toggle', authMiddleware, async (_req, res) => {
-  await setDoorPhysicalState(!store.state.doorOpen, 'App Simulator');
+app.post('/api/door/simulate/door-toggle', authMiddleware, (_req, res) => {
+  setDoorPhysicalState(!store.state.doorOpen, 'App Simulator');
   res.json({ ok: true, doorOpen: store.state.doorOpen, locked: store.state.locked });
 });
 
-app.post('/api/door/simulate/exit', authMiddleware, async (_req, res) => {
-  await performUnlock('Inside Egress', 'Touch-to-Exit', store.state.settings.unlockDurationSec);
+app.post('/api/door/simulate/exit', authMiddleware, (_req, res) => {
+  performUnlock('Inside Egress', 'Touch-to-Exit', store.state.settings.unlockDurationSec);
   res.json({ ok: true, locked: store.state.locked });
 });
 
-// --- PIN Management & Verification ---
-app.post('/api/pins/update', authMiddleware, async (req, res) => {
+// --- Sub-ms PIN Management & Verification ---
+app.post('/api/pins/update', authMiddleware, (req, res) => {
   const { currentPin, newPin } = req.body || {};
-  const user = await store.findUserById(req.user.sub);
+  const user = store.findUserById(req.user.sub);
   if (!user) return res.status(404).json({ error: 'User not found' });
 
-  if (!verifySecret(String(currentPin || ''), user.pinHash)) {
+  if (!verifyPinFast(String(currentPin || ''), user.pinHash)) {
     return res.status(400).json({ error: 'Current PIN is incorrect.' });
   }
   const cleanPin = String(newPin || '');
@@ -341,39 +369,39 @@ app.post('/api/pins/update', authMiddleware, async (req, res) => {
     return res.status(400).json({ error: 'PIN must be 4 or 6 digits.' });
   }
 
-  await store.updateUserPin(user.id, hashSecret(cleanPin), cleanPin.length);
-  await store.addHistory({
+  store.updateUserPin(user.id, hashPinFast(cleanPin), sha256Hex(cleanPin), cleanPin.length);
+  store.addHistory({
     id: uid('h'),
     timestamp: nowLabel(),
     actor: user.name,
     method: 'Mobile App',
     action: 'PIN Updated',
     result: 'GRANTED',
-    note: `${cleanPin.length}-digit PIN hashed & stored`
+    note: `${cleanPin.length}-digit PIN updated`
   });
 
   res.json({ ok: true, pinLength: cleanPin.length });
 });
 
-async function handlePinVerification(pin, sourceLabel) {
+function handlePinVerification(pin, sourceLabel) {
   if (store.state.pinLockoutRemainingSec > 0) {
     return { valid: false, status: 429, error: `Keypad locked out for ${store.state.pinLockoutRemainingSec}s` };
   }
   const cleanPin = String(pin || '');
-  const users = await store.listAllUsersWithSecrets();
-  const matchedUser = users.find((u) => u.active && verifySecret(cleanPin, u.pinHash));
+  const matchedUser = store.listAllUsersWithSecrets().find((u) => u.active && verifyPinFast(cleanPin, u.pinHash));
   if (matchedUser) {
     store.state.failedPinAttempts = 0;
-    await performUnlock(matchedUser.name, sourceLabel, store.state.settings.unlockDurationSec);
+    performUnlock(matchedUser.name, sourceLabel, store.state.settings.unlockDurationSec);
     return { valid: true, status: 200, actor: matchedUser.name, unlockDurationSec: store.state.settings.unlockDurationSec };
   }
 
-  const guests = await store.listGuestPinsWithSecrets();
-  const matchedGuest = guests.find((g) => g.active && g.usedCount < g.maxUses && verifySecret(cleanPin, g.pinHash));
+  const matchedGuest = store.listGuestPinsWithSecrets().find(
+    (g) => g.active && g.usedCount < g.maxUses && verifyPinFast(cleanPin, g.pinHash)
+  );
   if (matchedGuest) {
     store.state.failedPinAttempts = 0;
-    await store.incrementGuestUse(matchedGuest.id);
-    await performUnlock(`Guest (${matchedGuest.guestName})`, 'Guest PIN', store.state.settings.unlockDurationSec);
+    store.incrementGuestUse(matchedGuest.id);
+    performUnlock(`Guest (${matchedGuest.guestName})`, 'Guest PIN', store.state.settings.unlockDurationSec);
     return { valid: true, status: 200, actor: matchedGuest.guestName, unlockDurationSec: store.state.settings.unlockDurationSec };
   }
 
@@ -381,7 +409,7 @@ async function handlePinVerification(pin, sourceLabel) {
   const maxAttempts = store.state.settings.maxFailedPinAttempts;
   const lockedOut = store.state.failedPinAttempts >= maxAttempts;
 
-  await store.addHistory({
+  store.addHistory({
     id: uid('h'),
     timestamp: nowLabel(),
     actor: 'Keypad',
@@ -394,7 +422,7 @@ async function handlePinVerification(pin, sourceLabel) {
   if (lockedOut) {
     store.state.failedPinAttempts = 0;
     store.state.pinLockoutRemainingSec = store.state.settings.lockoutCooldownSec;
-    await store.addNotification({
+    store.addNotification({
       id: uid('n'),
       title: 'Security Alert: Keypad Lockout',
       message: `${maxAttempts} consecutive invalid PIN attempts. Keypad paused for ${store.state.pinLockoutRemainingSec}s.`,
@@ -423,33 +451,34 @@ async function handlePinVerification(pin, sourceLabel) {
   };
 }
 
-app.post('/api/pins/verify', authMiddleware, async (req, res) => {
-  const result = await handlePinVerification(req.body?.pin, 'Keypad PIN');
+app.post('/api/pins/verify', authMiddleware, (req, res) => {
+  const result = handlePinVerification(req.body?.pin, 'Voice / App PIN');
   if (result.valid) return res.json(result);
   return res.status(result.status).json({ error: result.error });
 });
 
 // --- Authorized Users ---
-app.get('/api/users', authMiddleware, async (_req, res) => {
-  res.json({ users: await store.listUsers() });
+app.get('/api/users', authMiddleware, (_req, res) => {
+  res.json({ users: store.listUsers() });
 });
 
-app.post('/api/users', authMiddleware, async (req, res) => {
+app.post('/api/users', authMiddleware, (req, res) => {
   const { name, email, role, pin } = req.body || {};
   const cleanPin = String(pin || '');
   if (!name || !email || !/^\d{4}$|^\d{6}$/.test(cleanPin)) {
     return res.status(400).json({ error: 'Valid name, email, and 4/6-digit PIN required.' });
   }
-  if (await store.findUserByEmail(String(email).trim())) {
+  if (store.findUserByEmail(String(email).trim())) {
     return res.status(409).json({ error: 'User with this email already exists.' });
   }
-  const created = await store.createUser({
+  const created = store.createUser({
     id: uid('u'),
     name: String(name).trim(),
     email: String(email).trim().toLowerCase(),
     passwordHash: hashSecret('user1234'),
     role: ['ADMIN', 'MEMBER', 'OPERATOR'].includes(role) ? role : 'MEMBER',
-    pinHash: hashSecret(cleanPin),
+    pinHash: hashPinFast(cleanPin),
+    pinDeviceDigest: sha256Hex(cleanPin),
     pinLength: cleanPin.length,
     active: true,
     createdAt: new Date().toISOString().slice(0, 10)
@@ -457,24 +486,24 @@ app.post('/api/users', authMiddleware, async (req, res) => {
   res.status(201).json({ user: created });
 });
 
-app.patch('/api/users/:id/toggle', authMiddleware, async (req, res) => {
-  const active = await store.toggleUserActive(req.params.id);
+app.patch('/api/users/:id/toggle', authMiddleware, (req, res) => {
+  const active = store.toggleUserActive(req.params.id);
   if (active === null) return res.status(404).json({ error: 'User not found' });
   res.json({ ok: true, active });
 });
 
-app.delete('/api/users/:id', authMiddleware, async (req, res) => {
-  const deleted = await store.deleteUser(req.params.id);
+app.delete('/api/users/:id', authMiddleware, (req, res) => {
+  const deleted = store.deleteUser(req.params.id);
   if (!deleted) return res.status(400).json({ error: 'Cannot delete the last user.' });
   res.json({ ok: true });
 });
 
 // --- Guest PINs ---
-app.get('/api/guest-pins', authMiddleware, async (_req, res) => {
-  res.json({ guestPins: await store.listGuestPins() });
+app.get('/api/guest-pins', authMiddleware, (_req, res) => {
+  res.json({ guestPins: store.listGuestPins() });
 });
 
-app.post('/api/guest-pins', authMiddleware, async (req, res) => {
+app.post('/api/guest-pins', authMiddleware, (req, res) => {
   const { guestName, pin, expiresAtLabel, maxUses } = req.body || {};
   const cleanPin = String(pin || '');
   if (!guestName || !/^\d{4}$|^\d{6}$/.test(cleanPin)) {
@@ -483,14 +512,15 @@ app.post('/api/guest-pins', authMiddleware, async (req, res) => {
   const guest = {
     id: uid('g'),
     guestName: String(guestName).trim(),
-    pinHash: hashSecret(cleanPin),
+    pinHash: hashPinFast(cleanPin),
+    pinDeviceDigest: sha256Hex(cleanPin),
     pinLength: cleanPin.length,
     expiresAtLabel: expiresAtLabel || '24 Hours',
     maxUses: Math.max(1, Math.min(50, Number(maxUses || 2))),
     usedCount: 0,
     active: true
   };
-  await store.createGuestPin(guest);
+  store.createGuestPin(guest);
   res.status(201).json({
     guestPin: {
       id: guest.id,
@@ -505,32 +535,32 @@ app.post('/api/guest-pins', authMiddleware, async (req, res) => {
   });
 });
 
-app.delete('/api/guest-pins/:id', authMiddleware, async (req, res) => {
-  await store.deleteGuestPin(req.params.id);
+app.delete('/api/guest-pins/:id', authMiddleware, (req, res) => {
+  store.deleteGuestPin(req.params.id);
   res.json({ ok: true });
 });
 
 // --- History & Notifications ---
-app.get('/api/history', authMiddleware, async (_req, res) => {
-  res.json({ history: await store.listHistory() });
+app.get('/api/history', authMiddleware, (_req, res) => {
+  res.json({ history: store.listHistory() });
 });
 
-app.get('/api/notifications', authMiddleware, async (_req, res) => {
-  res.json({ notifications: await store.listNotifications() });
+app.get('/api/notifications', authMiddleware, (_req, res) => {
+  res.json({ notifications: store.listNotifications() });
 });
 
-app.post('/api/notifications/read-all', authMiddleware, async (_req, res) => {
-  await store.markAllNotificationsRead();
+app.post('/api/notifications/read-all', authMiddleware, (_req, res) => {
+  store.markAllNotificationsRead();
   res.json({ ok: true });
 });
 
-app.delete('/api/notifications', authMiddleware, async (_req, res) => {
-  await store.clearNotifications();
+app.delete('/api/notifications', authMiddleware, (_req, res) => {
+  store.clearNotifications();
   res.json({ ok: true });
 });
 
 // --- Device Wi-Fi & Settings ---
-app.put('/api/device/wifi', authMiddleware, async (req, res) => {
+app.put('/api/device/wifi', authMiddleware, (req, res) => {
   const { ssid, securityType, staticIpEnabled, staticIp } = req.body || {};
   if (!ssid || !String(ssid).trim()) {
     return res.status(400).json({ error: 'Wi-Fi SSID required.' });
@@ -565,7 +595,7 @@ app.put('/api/device/settings', authMiddleware, (req, res) => {
 });
 
 // --- ESP32 / Wokwi Device Endpoints ---
-app.post('/api/esp32/heartbeat', deviceAuthMiddleware, async (req, res) => {
+app.post('/api/esp32/heartbeat', deviceAuthMiddleware, (req, res) => {
   const { rssi, ip, doorOpen, firmwareVersion, wifiSsid } = req.body || {};
   if (rssi !== undefined) store.state.telemetry.wifiRssiDbm = Number(rssi);
   if (ip) store.state.telemetry.ipAddress = String(ip);
@@ -575,7 +605,7 @@ app.post('/api/esp32/heartbeat', deviceAuthMiddleware, async (req, res) => {
   store.state.telemetry.lastHeartbeat = nowLabel();
 
   if (typeof doorOpen === 'boolean' && doorOpen !== store.state.doorOpen) {
-    await setDoorPhysicalState(doorOpen, 'ESP32 Reed Sensor');
+    setDoorPhysicalState(doorOpen, 'ESP32 Reed Sensor');
   } else {
     broadcastState();
   }
@@ -587,29 +617,33 @@ app.post('/api/esp32/heartbeat', deviceAuthMiddleware, async (req, res) => {
     ok: true,
     command: cmd ? cmd.command : 'NONE',
     unlockDurationSec: cmd ? cmd.durationSec : store.state.settings.unlockDurationSec,
-    settings: store.state.settings
+    settings: store.state.settings,
+    pinDigests: store.getActiveDevicePinDigests()
   });
 });
 
-app.post('/api/esp32/verify-pin', deviceAuthMiddleware, async (req, res) => {
-  const result = await handlePinVerification(req.body?.pin, 'ESP32 Keypad');
+app.post('/api/esp32/verify-pin', deviceAuthMiddleware, (req, res) => {
+  const result = handlePinVerification(req.body?.pin, 'ESP32 Keypad');
   if (result.valid) {
     return res.json({ valid: true, unlockDurationSec: result.unlockDurationSec, actor: result.actor });
   }
   return res.status(result.status).json({ valid: false, error: result.error });
 });
 
-app.post('/api/esp32/event', deviceAuthMiddleware, async (req, res) => {
+app.post('/api/esp32/event', deviceAuthMiddleware, (req, res) => {
   const { type } = req.body || {};
   switch (type) {
     case 'DOOR_OPEN':
-      await setDoorPhysicalState(true, 'ESP32 Reed Sensor');
+      setDoorPhysicalState(true, 'ESP32 Reed Sensor');
       break;
     case 'DOOR_CLOSED':
-      await setDoorPhysicalState(false, 'ESP32 Reed Sensor');
+      setDoorPhysicalState(false, 'ESP32 Reed Sensor');
       break;
     case 'EXIT_PRESSED':
-      await performUnlock('Inside Egress', 'ESP32 Touch-to-Exit', store.state.settings.unlockDurationSec);
+      performUnlock('Inside Egress', 'ESP32 Touch-to-Exit', store.state.settings.unlockDurationSec);
+      break;
+    case 'PIN_UNLOCK':
+      performUnlock('Keypad User', 'ESP32 Local Cache PIN', store.state.settings.unlockDurationSec);
       break;
     default:
       break;
@@ -630,6 +664,6 @@ wss.on('connection', (ws) => {
 
 store.init().then(() => {
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`AMS Smart Door Backend running on port ${PORT}`);
+    console.log(`AMS Smart Door Backend v1.1 running on port ${PORT}`);
   });
 });
