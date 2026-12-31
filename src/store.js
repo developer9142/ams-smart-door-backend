@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const { hashSecret } = require('./security');
+const { hashSecret, hashPinFast, sha256Hex } = require('./security');
 
 const userSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
@@ -8,6 +8,7 @@ const userSchema = new mongoose.Schema({
   passwordHash: String,
   role: { type: String, default: 'MEMBER' },
   pinHash: String,
+  pinDeviceDigest: String,
   pinLength: { type: Number, default: 4 },
   active: { type: Boolean, default: true },
   createdAt: String
@@ -17,6 +18,7 @@ const guestPinSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true },
   guestName: String,
   pinHash: String,
+  pinDeviceDigest: String,
   pinLength: Number,
   expiresAtLabel: String,
   maxUses: Number,
@@ -51,8 +53,7 @@ const HistoryModel = mongoose.models.History || mongoose.model('History', histor
 const NotificationModel = mongoose.models.Notification || mongoose.model('Notification', notificationSchema);
 
 function nowLabel() {
-  const d = new Date();
-  return d.toISOString().replace('T', ' ').slice(0, 19);
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
 }
 
 class SmartDoorStore {
@@ -68,7 +69,7 @@ class SmartDoorStore {
       pendingEspCommand: null,
       telemetry: {
         deviceId: 'AMS-DOOR-ESP32-01',
-        firmwareVersion: 'v1.0.0',
+        firmwareVersion: 'v1.1.0',
         wifiConnected: true,
         wifiSsid: 'AMS_Office_WiFi',
         wifiRssiDbm: -54,
@@ -107,18 +108,27 @@ class SmartDoorStore {
     const mongoUri = process.env.MONGO_URI;
     if (mongoUri && mongoUri.trim().length > 0) {
       try {
-        await mongoose.connect(mongoUri.trim(), { serverSelectionTimeoutMS: 6000 });
+        await mongoose.connect(mongoUri.trim(), { serverSelectionTimeoutMS: 5000 });
         this.mongoConnected = true;
         console.log('[DB] Connected to MongoDB.');
       } catch (err) {
-        console.warn('[DB] MongoDB connection failed, falling back to in-memory mode:', err.message);
+        console.warn('[DB] MongoDB failed, running in fast in-memory mode:', err.message);
         this.mongoConnected = false;
       }
     } else {
-      console.log('[DB] MONGO_URI not set — running in in-memory mode.');
+      console.log('[DB] MONGO_URI not set — running in sub-ms in-memory mode.');
     }
 
     await this.seedDefaults();
+    await this.warmHotCache();
+  }
+
+  async warmHotCache() {
+    if (!this.mongoConnected) return;
+    this.state.users = await UserModel.find().lean();
+    this.state.guestPins = await GuestPinModel.find().lean();
+    this.state.history = await HistoryModel.find().sort({ createdAtMs: -1 }).limit(100).lean();
+    this.state.notifications = await NotificationModel.find().sort({ createdAtMs: -1 }).limit(100).lean();
   }
 
   async seedDefaults() {
@@ -132,7 +142,8 @@ class SmartDoorStore {
             email: 'admin@amssmartdoor.com',
             passwordHash: hashSecret('admin123'),
             role: 'ADMIN',
-            pinHash: hashSecret('1234'),
+            pinHash: hashPinFast('1234'),
+            pinDeviceDigest: sha256Hex('1234'),
             pinLength: 4,
             active: true,
             createdAt: '2026-12-31'
@@ -143,7 +154,8 @@ class SmartDoorStore {
             email: 'manager@amssmartdoor.com',
             passwordHash: hashSecret('manager123'),
             role: 'MEMBER',
-            pinHash: hashSecret('2580'),
+            pinHash: hashPinFast('2580'),
+            pinDeviceDigest: sha256Hex('2580'),
             pinLength: 4,
             active: true,
             createdAt: '2026-12-31'
@@ -152,20 +164,13 @@ class SmartDoorStore {
         await GuestPinModel.create({
           id: 'g1',
           guestName: 'Courier Delivery',
-          pinHash: hashSecret('4589'),
+          pinHash: hashPinFast('4589'),
+          pinDeviceDigest: sha256Hex('4589'),
           pinLength: 4,
           expiresAtLabel: '24 Hours',
           maxUses: 2,
           usedCount: 0,
           active: true
-        });
-        await NotificationModel.create({
-          id: 'n1',
-          title: 'AMS Smart Door API Ready',
-          message: 'Backend connected to MongoDB and listening for ESP32 & app clients.',
-          timestamp: nowLabel(),
-          severity: 'INFO',
-          read: false
         });
       }
       return;
@@ -179,7 +184,8 @@ class SmartDoorStore {
           email: 'admin@amssmartdoor.com',
           passwordHash: hashSecret('admin123'),
           role: 'ADMIN',
-          pinHash: hashSecret('1234'),
+          pinHash: hashPinFast('1234'),
+          pinDeviceDigest: sha256Hex('1234'),
           pinLength: 4,
           active: true,
           createdAt: '2026-12-31'
@@ -190,7 +196,8 @@ class SmartDoorStore {
           email: 'manager@amssmartdoor.com',
           passwordHash: hashSecret('manager123'),
           role: 'MEMBER',
-          pinHash: hashSecret('2580'),
+          pinHash: hashPinFast('2580'),
+          pinDeviceDigest: sha256Hex('2580'),
           pinLength: 4,
           active: true,
           createdAt: '2026-12-31'
@@ -200,7 +207,8 @@ class SmartDoorStore {
         {
           id: 'g1',
           guestName: 'Courier Delivery',
-          pinHash: hashSecret('4589'),
+          pinHash: hashPinFast('4589'),
+          pinDeviceDigest: sha256Hex('4589'),
           pinLength: 4,
           expiresAtLabel: '24 Hours',
           maxUses: 2,
@@ -223,7 +231,7 @@ class SmartDoorStore {
         {
           id: 'n1',
           title: 'System Online',
-          message: 'AMS Smart Door backend started on cloud server.',
+          message: 'AMS Smart Door backend started in fast cache mode.',
           timestamp: nowLabel(),
           severity: 'INFO',
           read: false
@@ -232,23 +240,16 @@ class SmartDoorStore {
     }
   }
 
-  async findUserByEmail(email) {
-    if (this.mongoConnected) {
-      return UserModel.findOne({ email: email.toLowerCase() }).lean();
-    }
+  findUserByEmail(email) {
     return this.state.users.find((u) => u.email.toLowerCase() === email.toLowerCase()) || null;
   }
 
-  async findUserById(id) {
-    if (this.mongoConnected) {
-      return UserModel.findOne({ id }).lean();
-    }
+  findUserById(id) {
     return this.state.users.find((u) => u.id === id) || null;
   }
 
-  async listUsers() {
-    const users = this.mongoConnected ? await UserModel.find().lean() : this.state.users;
-    return users.map((u) => ({
+  listUsers() {
+    return this.state.users.map((u) => ({
       id: u.id,
       name: u.name,
       email: u.email,
@@ -260,15 +261,24 @@ class SmartDoorStore {
     }));
   }
 
-  async listAllUsersWithSecrets() {
-    return this.mongoConnected ? UserModel.find().lean() : this.state.users;
+  listAllUsersWithSecrets() {
+    return this.state.users;
   }
 
-  async createUser(user) {
+  getActiveDevicePinDigests() {
+    const userDigests = this.state.users
+      .filter((u) => u.active && u.pinDeviceDigest)
+      .map((u) => u.pinDeviceDigest);
+    const guestDigests = this.state.guestPins
+      .filter((g) => g.active && g.usedCount < g.maxUses && g.pinDeviceDigest)
+      .map((g) => g.pinDeviceDigest);
+    return [...new Set([...userDigests, ...guestDigests])];
+  }
+
+  createUser(user) {
+    this.state.users.unshift(user);
     if (this.mongoConnected) {
-      await UserModel.create(user);
-    } else {
-      this.state.users.unshift(user);
+      UserModel.create(user).catch((err) => console.error('[DB]', err.message));
     }
     return {
       id: user.id,
@@ -282,47 +292,41 @@ class SmartDoorStore {
     };
   }
 
-  async updateUserPin(userId, pinHash, pinLength) {
+  updateUserPin(userId, pinHash, pinDeviceDigest, pinLength) {
+    const user = this.state.users.find((u) => u.id === userId);
+    if (user) {
+      user.pinHash = pinHash;
+      user.pinDeviceDigest = pinDeviceDigest;
+      user.pinLength = pinLength;
+    }
     if (this.mongoConnected) {
-      await UserModel.updateOne({ id: userId }, { $set: { pinHash, pinLength } });
-    } else {
-      const user = this.state.users.find((u) => u.id === userId);
-      if (user) {
-        user.pinHash = pinHash;
-        user.pinLength = pinLength;
-      }
+      UserModel.updateOne({ id: userId }, { $set: { pinHash, pinDeviceDigest, pinLength } })
+        .catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async toggleUserActive(userId) {
-    if (this.mongoConnected) {
-      const user = await UserModel.findOne({ id: userId });
-      if (!user) return null;
-      user.active = !user.active;
-      await user.save();
-      return user.active;
-    }
+  toggleUserActive(userId) {
     const user = this.state.users.find((u) => u.id === userId);
     if (!user) return null;
     user.active = !user.active;
+    if (this.mongoConnected) {
+      UserModel.updateOne({ id: userId }, { $set: { active: user.active } })
+        .catch((err) => console.error('[DB]', err.message));
+    }
     return user.active;
   }
 
-  async deleteUser(userId) {
-    if (this.mongoConnected) {
-      const total = await UserModel.countDocuments();
-      if (total <= 1) return false;
-      await UserModel.deleteOne({ id: userId });
-      return true;
-    }
+  deleteUser(userId) {
     if (this.state.users.length <= 1) return false;
     this.state.users = this.state.users.filter((u) => u.id !== userId);
+    if (this.mongoConnected) {
+      UserModel.deleteOne({ id: userId }).catch((err) => console.error('[DB]', err.message));
+    }
     return true;
   }
 
-  async listGuestPins() {
-    const list = this.mongoConnected ? await GuestPinModel.find().lean() : this.state.guestPins;
-    return list.map((g) => ({
+  listGuestPins() {
+    return this.state.guestPins.map((g) => ({
       id: g.id,
       guestName: g.guestName,
       maskedPin: '•'.repeat(g.pinLength || 4),
@@ -334,86 +338,70 @@ class SmartDoorStore {
     }));
   }
 
-  async listGuestPinsWithSecrets() {
-    return this.mongoConnected ? GuestPinModel.find().lean() : this.state.guestPins;
+  listGuestPinsWithSecrets() {
+    return this.state.guestPins;
   }
 
-  async createGuestPin(guest) {
+  createGuestPin(guest) {
+    this.state.guestPins.unshift(guest);
     if (this.mongoConnected) {
-      await GuestPinModel.create(guest);
-    } else {
-      this.state.guestPins.unshift(guest);
+      GuestPinModel.create(guest).catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async incrementGuestUse(guestId) {
+  incrementGuestUse(guestId) {
+    const g = this.state.guestPins.find((item) => item.id === guestId);
+    if (!g) return;
+    g.usedCount += 1;
+    if (g.usedCount >= g.maxUses) g.active = false;
     if (this.mongoConnected) {
-      const g = await GuestPinModel.findOne({ id: guestId });
-      if (!g) return;
-      g.usedCount += 1;
-      if (g.usedCount >= g.maxUses) g.active = false;
-      await g.save();
-    } else {
-      const g = this.state.guestPins.find((item) => item.id === guestId);
-      if (!g) return;
-      g.usedCount += 1;
-      if (g.usedCount >= g.maxUses) g.active = false;
+      GuestPinModel.updateOne({ id: guestId }, { $set: { usedCount: g.usedCount, active: g.active } })
+        .catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async deleteGuestPin(guestId) {
+  deleteGuestPin(guestId) {
+    this.state.guestPins = this.state.guestPins.filter((g) => g.id !== guestId);
     if (this.mongoConnected) {
-      await GuestPinModel.deleteOne({ id: guestId });
-    } else {
-      this.state.guestPins = this.state.guestPins.filter((g) => g.id !== guestId);
+      GuestPinModel.deleteOne({ id: guestId }).catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async addHistory(entry) {
+  addHistory(entry) {
+    this.state.history.unshift(entry);
+    if (this.state.history.length > 150) this.state.history.pop();
     if (this.mongoConnected) {
-      await HistoryModel.create(entry);
-    } else {
-      this.state.history.unshift(entry);
-      if (this.state.history.length > 150) this.state.history.pop();
+      HistoryModel.create({ ...entry, createdAtMs: Date.now() }).catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async listHistory() {
-    if (this.mongoConnected) {
-      return HistoryModel.find().sort({ createdAtMs: -1 }).limit(100).lean();
-    }
+  listHistory() {
     return this.state.history;
   }
 
-  async addNotification(notif) {
+  addNotification(notif) {
+    this.state.notifications.unshift(notif);
+    if (this.state.notifications.length > 100) this.state.notifications.pop();
     if (this.mongoConnected) {
-      await NotificationModel.create(notif);
-    } else {
-      this.state.notifications.unshift(notif);
-      if (this.state.notifications.length > 100) this.state.notifications.pop();
+      NotificationModel.create({ ...notif, createdAtMs: Date.now() }).catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async listNotifications() {
-    if (this.mongoConnected) {
-      return NotificationModel.find().sort({ createdAtMs: -1 }).limit(100).lean();
-    }
+  listNotifications() {
     return this.state.notifications;
   }
 
-  async markAllNotificationsRead() {
+  markAllNotificationsRead() {
+    this.state.notifications = this.state.notifications.map((n) => ({ ...n, read: true }));
     if (this.mongoConnected) {
-      await NotificationModel.updateMany({}, { $set: { read: true } });
-    } else {
-      this.state.notifications = this.state.notifications.map((n) => ({ ...n, read: true }));
+      NotificationModel.updateMany({}, { $set: { read: true } }).catch((err) => console.error('[DB]', err.message));
     }
   }
 
-  async clearNotifications() {
+  clearNotifications() {
+    this.state.notifications = [];
     if (this.mongoConnected) {
-      await NotificationModel.deleteMany({});
-    } else {
-      this.state.notifications = [];
+      NotificationModel.deleteMany({}).catch((err) => console.error('[DB]', err.message));
     }
   }
 }
